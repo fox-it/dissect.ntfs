@@ -11,15 +11,17 @@ from dissect.ntfs.ntfs import NTFS
 
 
 def mock_filename_entry(filename: str) -> IndexEntry:
-    attribute = c_ntfs._FILE_NAME(
-        FileNameLength=len(filename),
-        FileName=filename,
-    ).dumps()
+    attribute = bytes(
+        c_ntfs._FILE_NAME(
+            FileNameLength=len(filename),
+            FileName=filename,
+        )
+    )
     header = c_ntfs._INDEX_ENTRY(
         Length=len(c_ntfs._INDEX_ENTRY) + len(attribute),
         KeyLength=len(attribute),
     )
-    data = header.dumps() + attribute
+    data = bytes(header) + attribute
 
     mock_root = Mock(attribute_type=ATTRIBUTE_TYPE_CODE.FILE_NAME)
     mock_index = Mock(root=mock_root)
@@ -31,7 +33,7 @@ def mock_ulong_entry(value: int) -> IndexEntry:
         Length=len(c_ntfs._INDEX_ENTRY) + 4,
         KeyLength=4,
     )
-    data = header.dumps() + struct.pack("<I", value)
+    data = bytes(header) + struct.pack("<I", value)
 
     mock_root = Mock(attribute_type=ATTRIBUTE_TYPE_CODE.UNUSED)
     mock_index = Mock(root=mock_root)
