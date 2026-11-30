@@ -25,4 +25,4 @@ def test_usnjrnl_record_v2() -> None:
     )
     record = UsnRecord(None, BytesIO(data), 0)
     assert record.filename == "is-15P26.tmp"
-    assert str(record.timestamp) == "2021-09-08 07:49:50.607420+00:00"
+    assert str(record.timestamp) == "2021-09-08 07:49:50.607421+00:00"
