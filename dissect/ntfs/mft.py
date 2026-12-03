@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ntpath
+from collections import OrderedDict
 from functools import cached_property, lru_cache
 from io import BytesIO
 from operator import itemgetter
@@ -36,6 +37,10 @@ if TYPE_CHECKING:
     from dissect.ntfs.util import AttributeCollection
 
 
+#: How many directory indexes :class:`Mft` keeps parsed for reuse.
+MAX_CACHED_INDEXES = 16
+
+
 class Mft:
     """Interact with the ``$MFT`` (Master File Table).
 
@@ -49,6 +54,9 @@ class Mft:
         self.ntfs = ntfs
 
         self.get = lru_cache(4096)(self.get)
+        # Indexes are kept per record so the nodes they parsed are reused by the next lookup in the same
+        # directory. A small cache: a directory's lookups come together, and every index holds parsed buffers.
+        self._indexes: OrderedDict[tuple[int, int, str], Index] = OrderedDict()
 
     def __call__(self, ref: int | str | c_ntfs._MFT_SEGMENT_REFERENCE, *args, **kwargs) -> MftRecord:
         return self.get(ref, *args, **kwargs)
@@ -157,6 +165,24 @@ class Mft:
             return self._get_path(ref, root)
 
         raise TypeError(f"Invalid MFT reference: {ref!r}")
+
+    def _index(self, record: MftRecord, name: str) -> Index:
+        """Return the index ``name`` of ``record``, reused while it stays among the most recent ones.
+
+        Keyed by segment and sequence number: the image is read-only, so a record read again for the same segment
+        holds the same index.
+        """
+        key = (record.segment, record.header.SequenceNumber, name)
+        index = self._indexes.get(key)
+        if index is not None:
+            self._indexes.move_to_end(key)
+            return index
+
+        index = Index(record, name)
+        self._indexes[key] = index
+        if len(self._indexes) > MAX_CACHED_INDEXES:
+            self._indexes.popitem(last=False)
+        return index
 
     def segments(self, start: int = 0, end: int = -1) -> Iterator[MftRecord]:
         """Yield all valid MFT records, regardless if they're allocated or not.
@@ -505,6 +531,8 @@ class MftRecord:
         Args:
             name: The index name to open. For example, ``"$I30"``.
         """
+        if self.ntfs and self.ntfs.mft and self.segment is not None:
+            return self.ntfs.mft._index(self, name)
         return Index(self, name)
 
     def iterdir(self, dereference: bool = False, ignore_dos: bool = False) -> Iterator[IndexEntry | MftRecord]:

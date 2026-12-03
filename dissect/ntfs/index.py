@@ -103,13 +103,13 @@ class Index:
         if cmp == _cmp_filename:
             search_value = value.upper()
 
-        entries = list(self.root.entries())
+        entries = _node_entries(self.root)
 
         while True:
             entry = _bsearch(entries, search_value, cmp)
             if not entry.is_node or (not entry.is_end and cmp(entry, search_value) == Match.Equal):
                 break
-            entries = list(self.index_buffer(entry.node_vcn).entries())
+            entries = _node_entries(self.index_buffer(entry.node_vcn))
 
         if exact and (entry.is_end or cmp(entry, search_value) != Match.Equal):
             raise KeyError(f"Value not found: {value}")
@@ -313,6 +313,18 @@ class IndexEntry:
     def key_length(self) -> int:
         """Return the length of this index entry."""
         return self.header.KeyLength
+
+
+def _node_entries(node: IndexRoot | IndexBuffer) -> list[IndexEntry]:
+    """Return the entries of an index node for a search, parsed only the first time.
+
+    A search descends through the same root and upper nodes for every name it looks up, so the parsed entries are
+    kept on the node. Only searches keep them: a listing reads every node once and streams its entries.
+    """
+    entries = getattr(node, "_search_entries", None)
+    if entries is None:
+        entries = node._search_entries = list(node.entries())
+    return entries
 
 
 def _iter_entries(index: Index, fh: BinaryIO, offset: int, size: int) -> Iterator[IndexEntry]:
