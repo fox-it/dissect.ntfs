@@ -9,6 +9,7 @@ from dissect.ntfs.attr import AttributeRecord
 from dissect.ntfs.c_ntfs import ATTRIBUTE_TYPE_CODE, COLLATION, INDEX_ENTRY_END, INDEX_ENTRY_NODE, SECTOR_SHIFT, c_ntfs
 from dissect.ntfs.exceptions import (
     BrokenIndexError,
+    BrokenReferenceError,
     Error,
     FileNotFoundError,
     MftNotAvailableError,
@@ -117,28 +118,58 @@ class Index:
         return entry
 
     def entries(self) -> Iterator[IndexEntry]:
-        """Yield all :class:`IndexEntry`'s in this :class:`Index`."""
+        """Yield all :class:`IndexEntry`'s in this :class:`Index`.
+
+        Index buffers that are marked as free in the index ``$BITMAP`` are skipped. Use
+        :func:`~Index.unallocated_entries` to read the entries that remain in those.
+        """
         for entry in self.root.entries():
             if entry.is_end:
                 break
 
             yield entry
 
-        if self._index_stream:
-            vcn = 0
-            while True:
-                try:
-                    for entry in self.index_buffer(vcn).entries():
-                        if entry.is_end:
-                            break
+        yield from self._iter_buffer_entries(allocated=True)
 
-                        yield entry
-                except Error:
-                    pass
-                except EOFError:
-                    break
+    def unallocated_entries(self) -> Iterator[IndexEntry]:
+        """Yield the :class:`IndexEntry`'s in index buffers that are marked as free in the index ``$BITMAP``.
 
-                vcn += 1
+        Freed index buffers are not cleared, so they can still contain entries of deleted files, or older copies of
+        entries that now live in another index buffer. These entries are not part of the index. The MFT record they
+        refer to may have been reused since, in which case :func:`IndexEntry.dereference` raises a
+        :class:`~dissect.ntfs.exceptions.BrokenReferenceError`.
+        """
+        yield from self._iter_buffer_entries(allocated=False)
+
+    def _read_bitmap(self) -> bytes | None:
+        try:
+            return self.record.open(self.name, ATTRIBUTE_TYPE_CODE.BITMAP).read()
+        except Error:
+            return None
+
+    def _iter_buffer_entries(self, allocated: bool) -> Iterator[IndexEntry]:
+        if not self._index_stream:
+            return
+
+        bitmap = self._read_bitmap()
+        buffer_size = self.root.bytes_per_index_buffer
+
+        for idx in range(self._index_stream.size // buffer_size):
+            # Without a $BITMAP, consider every index buffer to be in use
+            in_use = bitmap is None or (idx >> 3 < len(bitmap) and bool(bitmap[idx >> 3] & (1 << (idx & 7))))
+            if in_use != allocated:
+                continue
+
+            try:
+                for entry in self.index_buffer((idx * buffer_size) >> self._vcn_size_shift).entries():
+                    if entry.is_end:
+                        break
+
+                    yield entry
+            except Error:
+                pass
+            except EOFError:
+                break
 
 
 class IndexRoot:
@@ -254,12 +285,22 @@ class IndexEntry:
 
         Raises:
             MftNotAvailableError: If no MFT is available.
+            BrokenReferenceError: If the sequence number of the file reference doesn't match the MFT record,
+                                  which means the MFT record has been reused for another file.
         """
         record = self.index.record
         if not record or not record.ntfs or not record.ntfs.mft:
             raise MftNotAvailableError
 
-        return record.ntfs.mft.get(segment_reference(self.header.FileReference))
+        reference = self.header.FileReference
+        target = record.ntfs.mft.get(segment_reference(reference))
+        if target.header.SequenceNumber != reference.SequenceNumber:
+            raise BrokenReferenceError(
+                f"Index entry refers to MFT record {target.segment}#{reference.SequenceNumber}, "
+                f"but the record has sequence number {target.header.SequenceNumber}"
+            )
+
+        return target
 
     @cached_property
     def key(self) -> bytes:
