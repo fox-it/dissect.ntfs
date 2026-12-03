@@ -273,7 +273,7 @@ def get_full_path(mft: Mft, name: str, parent: c_ntfs._MFT_SEGMENT_REFERENCE, se
 
             path.append(record.filename)
 
-            parent = record.attributes.FILE_NAME.attr.ParentDirectory
+            parent = record.attributes.FILE_NAME.parent_directory
         except Exception:
             path.append(f"<unknown_segment_0x{parent_ref:x}>")
             break
