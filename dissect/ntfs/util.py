@@ -15,7 +15,7 @@ from dissect.ntfs.c_ntfs import (
     SECTOR_SIZE,
 )
 from dissect.ntfs.exceptions import FilenameNotAvailableError, VolumeNotAvailableError
-from dissect.ntfs.stream import CompressedRunlistStream
+from dissect.ntfs.stream import CompressedRunlistStream, ValidDataRunlistStream
 
 if TYPE_CHECKING:
     from dissect.ntfs.attr import Attribute
@@ -106,6 +106,9 @@ class AttributeCollection(list):
     def open(self, allocated: bool = False) -> BinaryIO:
         """Open the data streams on a list of attributes, resident or non-resident.
 
+        When reading the actual stream size, data beyond the valid data length of the stream reads as zeros, like it
+        does in NTFS. When reading the allocated stream size, all data is read as it is on disk.
+
         Args:
             allocated: Use the actual stream size or the allocated stream size (i.e. include slack space or not).
 
@@ -125,6 +128,10 @@ class AttributeCollection(list):
         runs = self._get_dataruns(attrs)
         size = attrs[0].header.allocated_size if allocated else attrs[0].header.size
 
+        valid_size = None
+        if not allocated and (valid_data_length := max(0, attrs[0].header.valid_data_length)) < size:
+            valid_size = valid_data_length
+
         if attrs[0].header.flags & ATTRIBUTE_FLAG_COMPRESSION_MASK:
             return CompressedRunlistStream(
                 ntfs.fh,
@@ -132,7 +139,11 @@ class AttributeCollection(list):
                 size,
                 ntfs.cluster_size,
                 attrs[0].header.compression_unit,
+                valid_size,
             )
+
+        if valid_size is not None:
+            return ValidDataRunlistStream(ntfs.fh, runs, size, ntfs.cluster_size, valid_size)
 
         return RunlistStream(
             ntfs.fh,

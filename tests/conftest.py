@@ -66,3 +66,11 @@ def ntfs_fragmented_mft_fh() -> BinaryIO:
             stream.add(int(offset), len(buf), io.BytesIO(buf), 0)
 
     return stream
+
+
+@pytest.fixture
+def ntfs_valid_data_length_bin() -> Iterator[BinaryIO]:
+    # A 2 MiB volume made with mkntfs -T and filled through ntfs-3g, which always writes a ValidDataLength equal to
+    # the FileSize. The ValidDataLength was then lowered in the MFT records: vdl.bin (100000 bytes 0xaa) to 40000,
+    # vdl_zero.bin (10000 bytes 0xbb) to 0, and compressed\comp.bin (a compressed file of 210000 bytes) to 70000.
+    yield from open_file_gz("_data/ntfs_valid_data_length.bin.gz")
