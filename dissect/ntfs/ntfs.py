@@ -9,6 +9,7 @@ from dissect.ntfs.c_ntfs import (
     DEFAULT_INDEX_SIZE,
     DEFAULT_RECORD_SIZE,
     DEFAULT_SECTOR_SIZE,
+    FILE_NUMBER_UPCASE,
     FILE_NUMBER_VOLUME,
     NTFS_SIGNATURE,
     c_ntfs,
@@ -16,10 +17,12 @@ from dissect.ntfs.c_ntfs import (
 from dissect.ntfs.exceptions import Error, FileNotFoundError, VolumeNotAvailableError
 from dissect.ntfs.mft import Mft, MftRecord
 from dissect.ntfs.secure import Secure
+from dissect.ntfs.upcase import default_upcase_table, upcase_table
 from dissect.ntfs.usnjrnl import UsnJrnl
 from dissect.ntfs.util import bsf
 
 if TYPE_CHECKING:
+    from array import array
     from collections.abc import Iterator
 
 
@@ -137,6 +140,24 @@ class NTFS:
     @cached_property
     def serial(self) -> int | None:
         return self.boot_sector.SerialNumber if self.boot_sector else None
+
+    @cached_property
+    def upcase(self) -> array:
+        """Return the ``$UpCase`` table of this volume, which is used to compare file names.
+
+        If the ``$UpCase`` file can't be read, for example when there is no volume, a default table is returned.
+        """
+        if self.mft:
+            try:
+                table = upcase_table(self.mft.get(FILE_NUMBER_UPCASE).open().read())
+            except (Error, EOFError):
+                pass
+            else:
+                # Every $UpCase table maps a-z to A-Z, anything else is not a usable table
+                if table[0x61:0x7B] == default_upcase_table()[0x61:0x7B]:
+                    return table
+
+        return default_upcase_table()
 
     @cached_property
     def volume_name(self) -> str | None:

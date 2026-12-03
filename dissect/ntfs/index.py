@@ -13,9 +13,11 @@ from dissect.ntfs.exceptions import (
     FileNotFoundError,
     MftNotAvailableError,
 )
+from dissect.ntfs.upcase import code_units, default_upcase_table
 from dissect.ntfs.util import apply_fixup, segment_reference
 
 if TYPE_CHECKING:
+    from array import array
     from collections.abc import Callable, Iterator
 
     from dissect.ntfs.mft import MftRecord
@@ -99,22 +101,64 @@ class Index:
         if not cmp:
             raise NotImplementedError(f"No collation function for collation rule: {self.root.collation_rule}")
 
-        search_value = value
         if cmp == _cmp_filename:
-            search_value = value.upper()
+            return self._search_filename(value, exact)
 
         entries = list(self.root.entries())
 
         while True:
-            entry = _bsearch(entries, search_value, cmp)
-            if not entry.is_node or (not entry.is_end and cmp(entry, search_value) == Match.Equal):
+            entry = _bsearch(entries, value, cmp)
+            if not entry.is_node or (not entry.is_end and cmp(entry, value) == Match.Equal):
                 break
             entries = list(self.index_buffer(entry.node_vcn).entries())
 
-        if exact and (entry.is_end or cmp(entry, search_value) != Match.Equal):
+        if exact and (entry.is_end or cmp(entry, value) != Match.Equal):
             raise KeyError(f"Value not found: {value}")
 
         return entry
+
+    def _search_filename(self, value: str, exact: bool) -> IndexEntry:
+        """Search a file name index, like :func:`~Index.search`.
+
+        File names are sorted on their upcased UTF-16 code units, and then on their code units. Prefer the entry with
+        the exact name, which only matters in directories with case sensitive names (POSIX namespace), and otherwise
+        return an entry that matches case-insensitively.
+        """
+        search_value = _filename_key(value, self.upcase)
+        entries = list(self.root.entries())
+        # The entries around the position of the name at each level, which includes its neighbours in the sort order
+        neighbours = []
+
+        while True:
+            idx = _bsearch_index(entries, search_value, _cmp_filename_exact)
+            entry = entries[idx]
+            if not entry.is_end:
+                if _cmp_filename_exact(entry, search_value) == Match.Equal:
+                    return entry
+                neighbours.append(entry)
+            if idx > 0:
+                neighbours.append(entries[idx - 1])
+
+            if not entry.is_node:
+                break
+            entries = list(self.index_buffer(entry.node_vcn).entries())
+
+        # Entries that only differ in case sort next to each other, so a case-insensitive match is a neighbour
+        for neighbour in neighbours:
+            if _cmp_filename(neighbour, search_value) == Match.Equal:
+                return neighbour
+
+        if exact:
+            raise KeyError(f"Value not found: {value}")
+
+        return entry
+
+    @property
+    def upcase(self) -> array:
+        """Return the ``$UpCase`` table used to compare file names in this index."""
+        if self.record and self.record.ntfs:
+            return self.record.ntfs.upcase
+        return default_upcase_table()
 
     def entries(self) -> Iterator[IndexEntry]:
         """Yield all :class:`IndexEntry`'s in this :class:`Index`."""
@@ -331,7 +375,7 @@ def _iter_entries(index: Index, fh: BinaryIO, offset: int, size: int) -> Iterato
         offset += entry.length
 
 
-def _bsearch(entries: list[IndexEntry], value: Any, cmp: Callable[[IndexEntry, Any], Match]) -> IndexEntry:
+def _bsearch_index(entries: list[IndexEntry], value: Any, cmp: Callable[[IndexEntry, Any], Match]) -> int:
     min_idx = 0
     max_idx = len(entries) - 1
 
@@ -343,19 +387,54 @@ def _bsearch(entries: list[IndexEntry], value: Any, cmp: Callable[[IndexEntry, A
         if not test_entry.is_end and result == Match.Greater:
             min_idx = test_idx + 1
         elif result == Match.Equal:
-            return test_entry
+            return test_idx
         else:
             max_idx = test_idx
 
-    return entries[min_idx]
+    return min_idx
 
 
-def _cmp_filename(entry: IndexEntry, value: str) -> Match:
+def _bsearch(entries: list[IndexEntry], value: Any, cmp: Callable[[IndexEntry, Any], Match]) -> IndexEntry:
+    return entries[_bsearch_index(entries, value, cmp)]
+
+
+def _filename_key(name: str, upcase: array) -> tuple[list[int], list[int]]:
+    """Return the key that NTFS sorts a file name on: its upcased UTF-16 code units, then its own code units."""
+    units = code_units(name.encode("utf-16-le", "surrogatepass"))
+    return [upcase[unit] for unit in units], units.tolist()
+
+
+def _entry_filename_key(entry: IndexEntry) -> tuple[list[int], list[int]]:
     # We could parse an entire _FILE_NAME here but for performance reasons we cheat
     # FileNameLength is at offset 64 and is a single byte
     length = entry.buf[64]
     # FileName starts at offset 66 and is double the FileNameLength because of UTF-16 encoding
-    test_value = entry.buf[66 : 66 + (length * 2)].decode("utf-16-le").upper()
+    units = code_units(entry.buf[66 : 66 + (length * 2)])
+    upcase = entry.index.upcase
+    return [upcase[unit] for unit in units], units.tolist()
+
+
+def _cmp_filename(entry: IndexEntry, value: str | tuple[list[int], list[int]]) -> Match:
+    """Compare file names case-insensitively, by their upcased UTF-16 code units."""
+    if isinstance(value, str):
+        value = _filename_key(value, entry.index.upcase)
+
+    value = value[0]
+    test_value = _entry_filename_key(entry)[0]
+
+    if value < test_value:
+        return Match.Less
+    if value == test_value:
+        return Match.Equal
+    return Match.Greater
+
+
+def _cmp_filename_exact(entry: IndexEntry, value: str | tuple[list[int], list[int]]) -> Match:
+    """Compare file names in the order of the index: by their upcased UTF-16 code units, then by the code units."""
+    if isinstance(value, str):
+        value = _filename_key(value, entry.index.upcase)
+
+    test_value = _entry_filename_key(entry)
 
     if value < test_value:
         return Match.Less

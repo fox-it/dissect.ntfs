@@ -66,3 +66,11 @@ def ntfs_fragmented_mft_fh() -> BinaryIO:
             stream.add(int(offset), len(buf), io.BytesIO(buf), 0)
 
     return stream
+
+
+@pytest.fixture
+def ntfs_upcase_bin() -> Iterator[BinaryIO]:
+    # A 2 MiB volume made with mkntfs -T and filled through ntfs-3g, with directories of names that sort differently
+    # under the $UpCase table than under Python's str.upper(), and names that only differ in case. Each file contains
+    # its own name in UTF-8.
+    yield from open_file_gz("_data/ntfs_upcase.bin.gz")
