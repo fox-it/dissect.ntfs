@@ -13,6 +13,10 @@ class BrokenMftError(Error):
     pass
 
 
+class BrokenReferenceError(Error):
+    pass
+
+
 class FilenameNotAvailableError(Error):
     pass
 
