@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import struct
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from dissect.util.stream import RangeStream, RunlistStream
@@ -116,15 +117,48 @@ class AttributeHeader:
         offset: The offset in the file-like object to parse an attribute header from.
     """
 
-    __slots__ = ("fh", "header", "offset", "record")
+    __slots__ = (
+        "_form",
+        "_header",
+        "_name_length",
+        "_name_offset",
+        "_raw",
+        "_type",
+        "fh",
+        "flags",
+        "offset",
+        "record",
+        "record_length",
+        "resident",
+    )
 
     def __init__(self, fh: BinaryIO, offset: int, record: MftRecord | None = None):
         self.fh = fh
         self.offset = offset
         self.record = record
 
+        # The fields every caller needs are read with struct; the full cstruct header (with its Form union)
+        # is only built when someone asks for it, as parsing the union costs several times more than the rest
         fh.seek(offset)
-        self.header = c_ntfs._ATTRIBUTE_RECORD_HEADER(fh)
+        raw = fh.read(_ATTRIBUTE_HEADER_SIZE)
+        if len(raw) < _ATTRIBUTE_HEADER_SIZE:
+            raise EOFError("Not enough data for an attribute header")
+
+        type_code, self.record_length, form_code, self._name_length, self._name_offset, self.flags, _ = (
+            _ATTRIBUTE_COMMON.unpack_from(raw)
+        )
+        self._type = type_code
+        self.resident = form_code == 0
+        self._form = (_RESIDENT_FORM if self.resident else _NONRESIDENT_FORM).unpack_from(raw, 16)
+        self._raw = raw
+        self._header = None
+
+    @property
+    def header(self) -> c_ntfs._ATTRIBUTE_RECORD_HEADER:
+        """Return the full ``_ATTRIBUTE_RECORD_HEADER`` structure, parsed on first access."""
+        if self._header is None:
+            self._header = c_ntfs._ATTRIBUTE_RECORD_HEADER(self._raw)
+        return self._header
 
     def __repr__(self) -> str:
         return f"<${self.type.name} size={self.size}>"
@@ -142,53 +176,40 @@ class AttributeHeader:
     @property
     def type(self) -> ATTRIBUTE_TYPE_CODE:
         """Return the attribute type."""
-        return self.header.TypeCode
-
-    @property
-    def resident(self) -> bool:
-        """Return whether this attribute is resident or not."""
-        return self.header.FormCode == 0
-
-    @property
-    def record_length(self) -> int:
-        """Return the record length of this attribute."""
-        return self.header.RecordLength
+        return _ATTRIBUTE_TYPES.get(self._type) or ATTRIBUTE_TYPE_CODE(self._type)
 
     @property
     def name(self) -> str:
         """Return the name of this attribute."""
-        self.fh.seek(self.offset + self.header.NameOffset)
-        return self.fh.read(self.header.NameLength * 2).decode("utf-16-le")
-
-    @property
-    def flags(self) -> int:
-        """Return the attribute flags."""
-        return self.header.Flags
+        if not self._name_length:
+            return ""
+        self.fh.seek(self.offset + self._name_offset)
+        return self.fh.read(self._name_length * 2).decode("utf-16-le")
 
     @property
     def size(self) -> int:
         """Return the data size of this attribute."""
-        return self.header.Form.Resident.ValueLength if self.resident else self.header.Form.Nonresident.FileSize
+        return self._form[0] if self.resident else self._form[5]
 
     @property
     def allocated_size(self) -> int | None:
         """Return the allocated size if non-resident, else None."""
-        return self.header.Form.Nonresident.AllocatedLength if not self.resident else None
+        return self._form[4] if not self.resident else None
 
     @property
     def lowest_vcn(self) -> int | None:
         """Return the lowest VCN if non-resident, else None."""
-        return self.header.Form.Nonresident.LowestVcn if not self.resident else None
+        return self._form[0] if not self.resident else None
 
     @property
     def highest_vcn(self) -> int | None:
         """Return the highest VCN if non-resident, else None."""
-        return self.header.Form.Nonresident.HighestVcn if not self.resident else None
+        return self._form[1] if not self.resident else None
 
     @property
     def compression_unit(self) -> int | None:
         """Return the compression unit if non-resident, else None."""
-        return self.header.Form.Nonresident.CompressionUnit if not self.resident else None
+        return self._form[3] if not self.resident else None
 
     def dataruns(self) -> list[tuple[int, int]]:
         """Return the dataruns of this attribute, if non-resident.
@@ -201,7 +222,7 @@ class AttributeHeader:
 
         fh = self.fh
 
-        fh.seek(self.offset + self.header.Form.Nonresident.MappingPairsOffset)
+        fh.seek(self.offset + self._form[2])
 
         runs = []
         run_offset = None
@@ -235,7 +256,7 @@ class AttributeHeader:
         if self.resident:
             return RangeStream(
                 self.fh,
-                self.offset + self.header.Form.Resident.ValueOffset,
+                self.offset + self._form[1],
                 self.size,
             )
 
@@ -405,12 +426,27 @@ class StandardInformation(AttributeRecord):
 class FileName(AttributeRecord):
     """Specific :class:`AttributeRecord` parser for ``$FILE_NAME``."""
 
-    __slots__ = ("attr",)
+    __slots__ = ("_attr", "_data", "_file_name", "_flags")
 
     def __init__(self, fh: BinaryIO, record: MftRecord | None = None):
         super().__init__(fh, record)
         data = fh.read().ljust(len(c_ntfs.STANDARD_INFORMATION_EX), b"\x00")
-        self.attr = c_ntfs._FILE_NAME(data)
+        # The name and namespace are read with struct; the full _FILE_NAME structure (with its union) is only
+        # built when another field is asked for
+        length, self._flags = _FILE_NAME_LENGTH_FLAGS.unpack_from(data, 64)
+        end = 66 + length * 2
+        if end > len(data):
+            raise EOFError("Not enough data for the $FILE_NAME name")
+        self._file_name = data[66:end].decode("utf-16-le")
+        self._data = data
+        self._attr = None
+
+    @property
+    def attr(self) -> c_ntfs._FILE_NAME:
+        """Return the full ``_FILE_NAME`` structure, parsed on first access."""
+        if self._attr is None:
+            self._attr = c_ntfs._FILE_NAME(self._data)
+        return self._attr
 
     def __repr__(self) -> str:
         return f"<$FILE_NAME {self.file_name}>"
@@ -482,16 +518,23 @@ class FileName(AttributeRecord):
     @property
     def flags(self) -> int:
         """Return the ``$FILE_NAME`` flags, which can be either ``FILE_NAME_NTFS`` or ``FILE_NAME_DOS``."""
-        return self.attr.Flags
+        return self._flags
 
     @property
     def file_name(self) -> str:
         """Return the file name string stored in this ``$FILE_NAME`` attribute."""
-        return self.attr.FileName
+        return self._file_name
+
+    @property
+    def parent_directory(self) -> c_ntfs._MFT_SEGMENT_REFERENCE:
+        """Return the ``$FILE_NAME`` ``ParentDirectory`` reference, without parsing the whole structure."""
+        if self._attr is not None:
+            return self._attr.ParentDirectory
+        return c_ntfs._MFT_SEGMENT_REFERENCE(self._data[:8])
 
     def full_path(self) -> str:
         """Use the parent directory reference to try to generate a full path from this file name."""
-        return get_full_path(self.record.ntfs.mft, self.file_name, self.attr.ParentDirectory)
+        return get_full_path(self.record.ntfs.mft, self.file_name, self.parent_directory)
 
     def is_dir(self) -> bool:
         """Return whether this ``$FILE_NAME`` attribute represents a directory."""
@@ -592,6 +635,13 @@ class ReparsePoint(AttributeRecord):
 
         return self.tag_header.Flags == c_ntfs.SYMLINK_FLAG.RELATIVE
 
+
+_ATTRIBUTE_COMMON = struct.Struct("<IIBBHHH")
+_RESIDENT_FORM = struct.Struct("<IHBB")
+_NONRESIDENT_FORM = struct.Struct("<QQHB5xqqqq")
+_ATTRIBUTE_HEADER_SIZE = len(c_ntfs._ATTRIBUTE_RECORD_HEADER)
+_ATTRIBUTE_TYPES = {member.value: member for member in ATTRIBUTE_TYPE_CODE}
+_FILE_NAME_LENGTH_FLAGS = struct.Struct("<BB")
 
 ATTRIBUTE_CLASS_MAP = {
     ATTRIBUTE_TYPE_CODE.STANDARD_INFORMATION: StandardInformation,

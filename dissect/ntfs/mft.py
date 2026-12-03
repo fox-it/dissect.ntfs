@@ -126,7 +126,7 @@ class Mft:
             return record
 
         attr = next((attr for attr in attrs if attr.flags != FILE_NAME_DOS), attrs[0])
-        return self.get(segment_reference(attr.attr.ParentDirectory))
+        return self.get(segment_reference(attr.parent_directory))
 
     def get(self, ref: int | str | c_ntfs._MFT_SEGMENT_REFERENCE, root: MftRecord | None = None) -> MftRecord:
         """Retrieve an MFT record using a variety of methods.
