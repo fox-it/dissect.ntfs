@@ -142,3 +142,30 @@ def test_mft_record_reparse_cloud_full(ntfs_cloud_bin: BinaryIO) -> None:
     assert record.is_cloud_file()
     assert record.is_file()
     assert record.open().read() == b"This is an example file in the OneDrive folder!\r\n"
+
+
+def test_mft_record_valid_data_length(ntfs_valid_data_length_bin: BinaryIO) -> None:
+    fs = NTFS(ntfs_valid_data_length_bin)
+
+    record = fs.mft.get("vdl.bin")
+    assert record.size() == 100000
+    assert record.open().read() == b"\xaa" * 40000 + b"\x00" * 60000
+    assert record.attributes.DATA[0].open().read() == b"\xaa" * 40000 + b"\x00" * 60000
+    assert record.attributes.DATA[0].header.valid_data_length == 40000
+
+    fh = record.open()
+    fh.seek(39990)
+    assert fh.read(20) == b"\xaa" * 10 + b"\x00" * 10
+
+    # Reading the allocated size still returns the data on disk beyond the valid data length
+    assert record.open(allocated=True).read(100000) == b"\xaa" * 100000
+
+    record = fs.mft.get("vdl_zero.bin")
+    assert record.open().read() == b"\x00" * 10000
+    assert record.open(allocated=True).read(10000) == b"\xbb" * 10000
+
+    data = b"compressible pattern " * 10000
+    record = fs.mft.get("compressed/comp.bin")
+    assert record.size() == len(data)
+    assert record.open().read() == data[:70000] + b"\x00" * (len(data) - 70000)
+    assert record.open(allocated=True).read(len(data)) == data

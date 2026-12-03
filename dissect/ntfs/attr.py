@@ -8,6 +8,7 @@ from dissect.util.ts import wintimestamp
 
 from dissect.ntfs.c_ntfs import ATTRIBUTE_TYPE_CODE, IO_REPARSE_TAG, c_ntfs
 from dissect.ntfs.exceptions import MftNotAvailableError, VolumeNotAvailableError
+from dissect.ntfs.stream import ValidDataRunlistStream
 from dissect.ntfs.util import ensure_volume, get_full_path, segment_reference, ts_to_ns, varint
 
 if TYPE_CHECKING:
@@ -176,6 +177,14 @@ class AttributeHeader:
         return self.header.Form.Nonresident.AllocatedLength if not self.resident else None
 
     @property
+    def valid_data_length(self) -> int | None:
+        """Return the valid data length if non-resident, else None.
+
+        Only the attribute with the lowest VCN of 0 has a meaningful value.
+        """
+        return self.header.Form.Nonresident.ValidDataLength if not self.resident else None
+
+    @property
     def lowest_vcn(self) -> int | None:
         """Return the lowest VCN if non-resident, else None."""
         return self.header.Form.Nonresident.LowestVcn if not self.resident else None
@@ -241,6 +250,9 @@ class AttributeHeader:
 
         ntfs = self.record.ntfs if self.record else None
         ensure_volume(ntfs)
+
+        if self.lowest_vcn == 0 and (valid_size := max(0, self.valid_data_length)) < self.size:
+            return ValidDataRunlistStream(ntfs.fh, self.dataruns(), self.size, ntfs.cluster_size, valid_size)
 
         return RunlistStream(
             ntfs.fh,
