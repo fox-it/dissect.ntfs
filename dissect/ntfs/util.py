@@ -209,7 +209,7 @@ def apply_fixup(data: bytes) -> bytes:
     ):
         raise ValueError(f"Fixup offset out of range: {fixup_offset}")
 
-    fixup = bytes(view[fixup_offset : fixup_offset + (fixup_count + 1) * 2])
+    fixup = view[fixup_offset:]
     sample = fixup[:2]
     fixup = fixup[2:]
 

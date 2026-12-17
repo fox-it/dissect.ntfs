@@ -264,6 +264,7 @@ class MftRecord:
             obj.data = apply_fixup(data)
         except ValueError as e:
             raise BrokenMftError(f"Invalid MFT record fixup: {e}") from e
+
         obj.header = c_ntfs._FILE_RECORD_SEGMENT_HEADER(obj.data)
         return obj
 

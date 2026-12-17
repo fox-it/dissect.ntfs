@@ -124,8 +124,7 @@ class AttributeHeader:
         self.record = record
 
         fh.seek(offset)
-        data = fh.read(24)
-        if len(data) != 24:
+        if len(data := fh.read(24)) != 24:
             raise EOFError("Truncated attribute header")
 
         header_size = len(c_ntfs._ATTRIBUTE_RECORD_HEADER)
